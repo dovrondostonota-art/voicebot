@@ -1016,8 +1016,8 @@ input,textarea,select{width:100%;background:#0f172a;color:#e2e8f0;border:1px sol
 <button class="btn" onclick="setVoice()">Saqlash</button>
 <div class="msg" id="setMsg"></div>
 </div></div>
-<div id="compose" class="hide" style="position:fixed;inset:0;background:rgba(0,0,0,.7);display:flex;align-items:center;justify-content:center;z-index:10">
-<div class="card" style="width:92%;max-width:480px">
+<div id="compose" style="position:fixed;inset:0;background:rgba(0,0,0,.7);align-items:center;justify-content:center;z-index:10;display:none">
+<div class="card" style="width:92%;max-width:480px;margin:16px">
 <h3 id="cpTitle">✉️ Xabar yuborish</h3>
 <div id="cpTarget"></div>
 <textarea id="cpText" rows="3" placeholder="Xabar matni (ixtiyoriy — fayl bilan birga caption bo'ladi)"></textarea>
@@ -1051,9 +1051,8 @@ async function loadUsers(){const us=await api('users');
  let rows=us.map(u=>`<tr><td>${esc(u.first_name)}${u.username?' @'+esc(u.username):''}</td>
  <td>${u.messages}</td><td>${esc(u.last_seen||'')}</td>
  <td>${u.banned?'<span class="tag ban">BAN</span>':'<span class="tag ok">OK</span>'}</td>
- <td><button class="act" style="background:#1e40af;color:#fff" onclick="openCompose('${u.id}','${esc(u.first_name)}${u.username?' @'+esc(u.username):''}')">✉️</button>
- ${u.banned?`<button class="act unbanbtn" onclick="unban('${u.id}')">Unban</button>`
- :`<button class="act banbtn" onclick="ban('${u.id}')">Ban</button>`}</td></tr>`).join('');
+ <td><button class="act msgbtn" data-uid="${u.id}" data-name="${esc(u.first_name)}${u.username?' @'+esc(u.username):''}" style="background:#1e40af;color:#fff">✉️</button>
+ <button class="act ${u.banned?'unbanbtn':'banbtn'}" data-act="${u.banned?'unban':'ban'}" data-uid="${u.id}">${u.banned?'Unban':'Ban'}</button></td></tr>`).join('');
  document.getElementById('users').innerHTML=`<div class="card"><table>
  <tr><th>Foydalanuvchi</th><th>Xabarlar</th><th>So'nggi faoliyat</th><th>Holat</th><th></th></tr>${rows}</table></div>`;}
 async function ban(uid){await api('ban',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid})});loadUsers()}
@@ -1069,14 +1068,20 @@ async function setVoice(){const v=document.getElementById('voiceSel').value;
  document.getElementById('setMsg').textContent='Saqlandi ✓';loadDash();}
 let cpUid='all',mediaRecorder=null,chunks=[],recordedBlob=null;
 function openCompose(uid,name){cpUid=uid;
- document.getElementById('cpTitle').textContent='✉️ '+(uid==='all'?'BARCHAGA broadcast':'→ '+name);
+ document.getElementById('compose').style.display='flex';
+ document.getElementById('cpTitle').textContent='✉️ → '+(name||uid);
  document.getElementById('cpTarget').innerHTML=uid==='all'
   ?'<label style="font-size:12px"><input type="radio" name="cpT" value="all" checked> Barcha foydalanuvchilar</label> <label style="font-size:12px"><input type="radio" name="cpT" value="one"> Faqat shu user</label>'
   :'';
  document.getElementById('cpMsg').textContent='';
  document.getElementById('cpFile').value='';recordedBlob=null;
  document.getElementById('compose').classList.remove('hide');}
-function closeCompose(){document.getElementById('compose').classList.add('hide');stopRec();}
+function closeCompose(){document.getElementById('compose').style.display='none';stopRec();}
+document.getElementById('users').addEventListener('click',e=>{
+ const b=e.target.closest('button[data-uid]'); if(!b)return;
+ if(b.classList.contains('msgbtn')) openCompose(b.dataset.uid,b.dataset.name||'');
+ else if(b.dataset.act==='ban') ban(b.dataset.uid);
+ else if(b.dataset.act==='unban') unban(b.dataset.uid);});
 function fileToB64(f){return new Promise(res=>{const r=new FileReader();r.onload=()=>res(r.result.split(',')[1]);r.readAsDataURL(f)})}
 function kindOf(mime,name){if(mime.startsWith('image/'))return'photo';if(mime.startsWith('video/'))return'video';return'voice'}
 async function toggleRec(){
