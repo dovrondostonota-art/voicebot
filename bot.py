@@ -290,6 +290,20 @@ def load_chatlog() -> None:
             chatlog = json.load(f)
     except Exception:
         chatlog = {}
+    # backfill legacy text history into chatlog for users without entries
+    for uid_key, langs in histories.items():
+        uid = str(uid_key)
+        if chatlog.get(uid):
+            continue
+        entries = []
+        for lang in ("uz", "en"):
+            for m in (langs.get(lang) or []):
+                entries.append({
+                    "ts": "", "from": m.get("role", "user"),
+                    "kind": "text", "text": m.get("content", ""),
+                })
+        if entries:
+            chatlog[uid] = entries[-CHATLOG_MAX:]
 
 
 def get_mode(user_id: int) -> str:
@@ -1416,14 +1430,32 @@ BC_JS = COMPOSE_JS.replace(
 
 def _history_block_html(uid: str) -> str:
     entries = chatlog.get(str(uid), [])[-30:]
-    if not entries:
+    if entries:
+        return "".join(
+            f'<div class="msgrow {"me" if e.get("from") == "user" else "bot"}">'
+            f'<small style="color:#94a3b8">{_esc(e.get("ts", ""))} {_esc(KIND_ICONS.get(e.get("kind"), "💬"))}</small><br>'
+            f'<b>{"👤" if e.get("from") == "user" else "🤖"}</b> {_esc(e.get("text", ""))}</div>'
+            for e in entries
+        )
+    # fallback: legacy AI-context history (text messages only, no timestamps)
+    try:
+        h = histories.get(int(uid), {})
+    except Exception:
+        h = {}
+    parts = []
+    for lang in ("uz", "en"):
+        msgs = h.get(lang) or []
+        if not msgs:
+            continue
+        rows = "".join(
+            f'<div class="msgrow {"me" if m.get("role") == "user" else "bot"}">'
+            f'<b>{"👤" if m.get("role") == "user" else "🤖"}</b> {_esc(m.get("content", ""))}</div>'
+            for m in msgs[-20:]
+        )
+        parts.append(f'<div style="margin:8px 0"><b style="font-size:12px;color:#94a3b8">{lang.upper()} (eski tarix)</b>{rows}</div>')
+    if not parts:
         return '<p style="font-size:12px;color:#94a3b8">Suhbat tarixi topilmadi</p>'
-    return "".join(
-        f'<div class="msgrow {"me" if e.get("from") == "user" else "bot"}">'
-        f'<small style="color:#94a3b8">{_esc(e.get("ts", ""))} {_esc(KIND_ICONS.get(e.get("kind"), "💬"))}</small><br>'
-        f'<b>{"👤" if e.get("from") == "user" else "🤖"}</b> {_esc(e.get("text", ""))}</div>'
-        for e in entries
-    )
+    return "".join(parts)
 
 
 def _compose_html(key: str, uid: str, done: str = "") -> bytes:
