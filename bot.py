@@ -516,6 +516,8 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "FEATURES:\n"
         "🎤 Voice messages — I listen, transcribe and reply with a voice message\n"
         "🖼 Photos — send a picture, I'll describe it and reply with voice\n"
+        "🎬 Videos — I'll listen to the audio and reply\n"
+        "📄 Documents — send .txt/.pdf/.md files, I'll read and reply\n"
         "/voice — change my English voice (troy, hannah, autumn, diana)\n"
         "💾 Conversation history is saved — /clear resets it\n\n"
         "COMMANDS:\n"
@@ -537,6 +539,8 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "ВОЗМОЖНОСТИ:\n"
         "🎤 Голосовые сообщения — я слушаю, распознаю и отвечаю голосом\n"
         "🖼 Фотографии — отправьте картинку, я опишу её и отвечу голосом\n"
+        "🎬 Видео — я послушаю аудио и отвечу\n"
+        "📄 Документы — отправьте .txt/.pdf/.md, я прочитаю и отвечу\n"
         "/voice — сменить мой английский голос (troy, hannah, autumn, diana)\n"
         "💾 История диалога сохраняется — /clear очищает её\n\n"
         "КОМАНДЫ:\n"
@@ -558,6 +562,8 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "IMKONIYATLAR:\n"
         "🎤 Ovozli xabarlar — men tinglayman, tanib olaman va ovozda javob beraman\n"
         "🖼 Rasmlar — rasm yuboring, men uni tavsiflab ovozda javob beraman\n"
+        "🎬 Videolar — audiosi eshitib javob beraman\n"
+        "📄 Hujjatlar — .txt/.pdf/.md yuboring, o'qib javob beraman\n"
         "/voice — mening inglizcha ovozimni almashtirish (troy, hannah, autumn, diana)\n"
         "💾 Suhbat tarixi saqlanadi — /clear uni tozalaydi\n\n"
         "BUYRUQLAR:\n"
@@ -727,6 +733,129 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await notify_admin(context, f"Photo error: {e}")
 
 
+def _extract_audio_to_wav(input_path: str) -> str:
+    """Extract audio track from any media file to 16kHz mono wav for STT."""
+    import subprocess
+    wav = input_path + ".stt.wav"
+    subprocess.run(
+        ["ffmpeg", "-y", "-i", input_path, "-vn", "-ac", "1", "-ar", "16000", wav],
+        check=True, capture_output=True,
+    )
+    return wav
+
+
+async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    record_user(update)
+    if is_banned(update.effective_user.id):
+        return
+    status = await update.message.reply_text("Watching video...")
+    tmp_paths = []
+    try:
+        tg_file = await update.message.video.get_file()
+        src = os.path.join(tempfile.gettempdir(), f"vid_{os.getpid()}_{tg_file.file_id[-8:]}.mp4")
+        await tg_file.download_to_drive(src)
+        tmp_paths.append(src)
+        wav = _extract_audio_to_wav(src)
+        tmp_paths.append(wav)
+        transcript = await transcribe_voice(wav)
+        for p in tmp_paths:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        if not transcript:
+            await status.edit_text("Sorry, I couldn't hear anything in the video.")
+            return
+        await status.delete()
+        caption = update.message.caption or ""
+        text = f"{caption}\n{transcript}".strip() if caption else transcript
+        await route_message(update, context, text)
+    except Exception as e:
+        logger.exception("Video error")
+        await status.edit_text(f"Error: {e}")
+        await notify_admin(context, f"Video error: {e}")
+
+
+TEXT_DOC_EXTS = {".txt", ".md", ".csv", ".json", ".py", ".js", ".html", ".log", ".srt", ".xml"}
+
+
+async def on_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    record_user(update)
+    if is_banned(update.effective_user.id):
+        return
+    status = await update.message.reply_text("Listening to audio...")
+    tmp_paths = []
+    try:
+        tg_file = await update.message.audio.get_file()
+        src = os.path.join(tempfile.gettempdir(), f"aud_{os.getpid()}_{tg_file.file_id[-8:]}.bin")
+        await tg_file.download_to_drive(src)
+        tmp_paths.append(src)
+        wav = _extract_audio_to_wav(src)
+        tmp_paths.append(wav)
+        transcript = await transcribe_voice(wav)
+        for p in tmp_paths:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        if not transcript:
+            await status.edit_text("Sorry, I couldn't understand the audio.")
+            return
+        await status.delete()
+        await route_message(update, context, transcript)
+    except Exception as e:
+        logger.exception("Audio error")
+        await status.edit_text(f"Error: {e}")
+        await notify_admin(context, f"Audio error: {e}")
+
+
+async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    record_user(update)
+    if is_banned(update.effective_user.id):
+        return
+    doc = update.message.document
+    name = doc.file_name or "file"
+    ext = os.path.splitext(name)[1].lower()
+    mime = doc.mime_type or ""
+    status = await update.message.reply_text(f"Reading {name}...")
+    tmp = None
+    try:
+        tg_file = await doc.get_file()
+        tmp = os.path.join(tempfile.gettempdir(), f"doc_{os.getpid()}_{doc.file_id[-8:]}")
+        await tg_file.download_to_drive(tmp)
+        text = ""
+        if ext == ".pdf" or mime == "application/pdf":
+            try:
+                from pypdf import PdfReader
+                reader = PdfReader(tmp)
+                text = "\n".join((p.extract_text() or "") for p in reader.pages[:20])
+            except Exception as e:
+                await status.edit_text(f"PDF o'qib bo'lmadi: {e}")
+                return
+        elif ext in TEXT_DOC_EXTS or mime.startswith("text/"):
+            with open(tmp, "r", encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        else:
+            await status.edit_text(f"{name} — bu format qo'llab-quvvatlanmaydi (.txt, .pdf, .md, .csv va hokazo yuboring).")
+            return
+        text = text.strip()[:8000]
+        if not text:
+            await status.edit_text("Fayldan matn topilmadi.")
+            return
+        await status.delete()
+        await route_message(update, context, f"[File: {name}]\n{text}")
+    except Exception as e:
+        logger.exception("Document error")
+        await status.edit_text(f"Error: {e}")
+        await notify_admin(context, f"Document error: {e}")
+    finally:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
 async def voice_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     args = context.args or []
     current = get_orpheus_voice()
@@ -887,6 +1016,20 @@ input,textarea,select{width:100%;background:#0f172a;color:#e2e8f0;border:1px sol
 <button class="btn" onclick="setVoice()">Saqlash</button>
 <div class="msg" id="setMsg"></div>
 </div></div>
+<div id="compose" class="hide" style="position:fixed;inset:0;background:rgba(0,0,0,.7);display:flex;align-items:center;justify-content:center;z-index:10">
+<div class="card" style="width:92%;max-width:480px">
+<h3 id="cpTitle">✉️ Xabar yuborish</h3>
+<div id="cpTarget"></div>
+<textarea id="cpText" rows="3" placeholder="Xabar matni (ixtiyoriy — fayl bilan birga caption bo'ladi)"></textarea>
+<input type="file" id="cpFile" accept="image/*,video/*,audio/*">
+<div style="display:flex;gap:8px;margin:6px 0">
+<button class="btn" style="width:auto" onclick="toggleRec()" id="recBtn">🎤 Ovoz yozish</button>
+<span id="recState" style="align-self:center;font-size:12px"></span>
+</div>
+<button class="btn" onclick="sendCompose()">Yuborish</button>
+<button class="btn" style="background:#475569" onclick="closeCompose()">Yopish</button>
+<div class="msg" id="cpMsg"></div>
+</div></div>
 <script>
 const KEY=new URLSearchParams(location.search).get('key')||'';
 const API='/api/';
@@ -908,7 +1051,8 @@ async function loadUsers(){const us=await api('users');
  let rows=us.map(u=>`<tr><td>${esc(u.first_name)}${u.username?' @'+esc(u.username):''}</td>
  <td>${u.messages}</td><td>${esc(u.last_seen||'')}</td>
  <td>${u.banned?'<span class="tag ban">BAN</span>':'<span class="tag ok">OK</span>'}</td>
- <td>${u.banned?`<button class="act unbanbtn" onclick="unban('${u.id}')">Unban</button>`
+ <td><button class="act" style="background:#1e40af;color:#fff" onclick="openCompose('${u.id}','${esc(u.first_name)}${u.username?' @'+esc(u.username):''}')">✉️</button>
+ ${u.banned?`<button class="act unbanbtn" onclick="unban('${u.id}')">Unban</button>`
  :`<button class="act banbtn" onclick="ban('${u.id}')">Ban</button>`}</td></tr>`).join('');
  document.getElementById('users').innerHTML=`<div class="card"><table>
  <tr><th>Foydalanuvchi</th><th>Xabarlar</th><th>So'nggi faoliyat</th><th>Holat</th><th></th></tr>${rows}</table></div>`;}
@@ -923,6 +1067,54 @@ async function loadSet(){const s=await api('settings');
 async function setVoice(){const v=document.getElementById('voiceSel').value;
  await api('voice',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({voice:v})});
  document.getElementById('setMsg').textContent='Saqlandi ✓';loadDash();}
+let cpUid='all',mediaRecorder=null,chunks=[],recordedBlob=null;
+function openCompose(uid,name){cpUid=uid;
+ document.getElementById('cpTitle').textContent='✉️ '+(uid==='all'?'BARCHAGA broadcast':'→ '+name);
+ document.getElementById('cpTarget').innerHTML=uid==='all'
+  ?'<label style="font-size:12px"><input type="radio" name="cpT" value="all" checked> Barcha foydalanuvchilar</label> <label style="font-size:12px"><input type="radio" name="cpT" value="one"> Faqat shu user</label>'
+  :'';
+ document.getElementById('cpMsg').textContent='';
+ document.getElementById('cpFile').value='';recordedBlob=null;
+ document.getElementById('compose').classList.remove('hide');}
+function closeCompose(){document.getElementById('compose').classList.add('hide');stopRec();}
+function fileToB64(f){return new Promise(res=>{const r=new FileReader();r.onload=()=>res(r.result.split(',')[1]);r.readAsDataURL(f)})}
+function kindOf(mime,name){if(mime.startsWith('image/'))return'photo';if(mime.startsWith('video/'))return'video';return'voice'}
+async function toggleRec(){
+ if(mediaRecorder&&mediaRecorder.state==='recording'){mediaRecorder.stop();return}
+ try{const stream=await navigator.mediaDevices.getUserMedia({audio:true});
+ chunks=[];mediaRecorder=new MediaRecorder(stream);
+ mediaRecorder.ondataavailable=e=>chunks.push(e.data);
+ mediaRecorder.onstop=()=>{stream.getTracks().forEach(t=>t.stop());recordedBlob=new Blob(chunks,{type:'audio/webm'});
+  document.getElementById('recState').textContent='Ovoz yozildi ✓ ('+(recordedBlob.size/1024|0)+'KB)';};
+ mediaRecorder.start();document.getElementById('recState').textContent='🔴 Yozilmoqda...';
+ document.getElementById('recBtn').textContent='⏹ To\'xtatish';}
+ catch(e){document.getElementById('recState').textContent='Mic ruxsati kerak: '+e;}}
+function stopRec(){if(mediaRecorder&&mediaRecorder.state==='recording')mediaRecorder.stop()}
+async function sendCompose(){
+ const text=document.getElementById('cpText').value.trim();
+ const file=document.getElementById('cpFile').files[0];
+ const tgt=document.querySelector('input[name=cpT]:checked');
+ const uid=(tgt&&tgt.value==='one')?'one':cpUid;
+ const realUid=uid==='one'?cpUid:uid;
+ document.getElementById('cpMsg').textContent='Yuborilmoqda...';
+ try{
+  if(recordedBlob&&!file){
+   const b64=await fileToB64(recordedBlob);
+   const r=await api('send_media',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({uid:realUid,kind:'voice',data_b64:b64,filename:'voice.webm',caption:text})});
+   document.getElementById('cpMsg').textContent=`Ovoz yuborildi: ${r.sent} ✓`;
+  }else if(file){
+   const b64=await fileToB64(file);
+   const r=await api('send_media',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({uid:realUid,kind:kindOf(file.type,file.name),data_b64:b64,filename:file.name,caption:text})});
+   document.getElementById('cpMsg').textContent=`Fayl yuborildi: ${r.sent} ✓`;
+  }else{
+   const r=await api('message',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({uid:realUid,text})});
+   document.getElementById('cpMsg').textContent=`Xabar yuborildi: ${r.sent} ✓`;
+  }
+  recordedBlob=null;document.getElementById('recState').textContent='';
+ }catch(e){document.getElementById('cpMsg').textContent='Xato: '+e;}}
 loadDash();
 </script></body></html>"""
 
@@ -955,9 +1147,67 @@ async def _do_broadcast(text: str) -> dict:
     return {"sent": sent, "failed": failed}
 
 
+async def _send_media_one(chat_id: int, kind: str, data: bytes, filename: str, caption: str) -> None:
+    if kind == "voice":
+        import subprocess
+        src = os.path.join(tempfile.gettempdir(), f"admvoice_{os.getpid()}_{chat_id}.bin")
+        ogg = src + ".ogg"
+        with open(src, "wb") as f:
+            f.write(data)
+        try:
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", src, "-c:a", "libopus", "-b:a", "64k", "-ar", "48000", "-ac", "1", ogg],
+                check=True, capture_output=True,
+            )
+            with open(ogg, "rb") as f:
+                data = f.read()
+        finally:
+            for p in (src, ogg):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        await BOT.send_voice(chat_id=chat_id, voice=data, caption=caption or None)
+    elif kind == "photo":
+        await BOT.send_photo(chat_id=chat_id, photo=data, caption=caption or None)
+    elif kind == "video":
+        await BOT.send_video(chat_id=chat_id, video=data, caption=caption or None)
+    else:
+        await BOT.send_audio(chat_id=chat_id, audio=data, caption=caption or None, filename=filename or "audio")
+
+
+async def _do_send_media(targets: list, kind: str, data: bytes, filename: str, caption: str) -> dict:
+    sent = failed = 0
+    for uid in targets:
+        try:
+            await _send_media_one(int(uid), kind, data, filename, caption)
+            sent += 1
+        except Exception as e:
+            logger.warning("send_media to %s failed: %s", uid, e)
+            failed += 1
+    return {"sent": sent, "failed": failed}
+
+
+async def _do_message(targets: list, text: str) -> dict:
+    sent = failed = 0
+    for uid in targets:
+        try:
+            await BOT.send_message(chat_id=int(uid), text=text)
+            sent += 1
+        except Exception:
+            failed += 1
+    return {"sent": sent, "failed": failed}
+
+
+def _target_uids(uid: str) -> list:
+    if uid == "all":
+        return [u for u, d in users_db.items() if not d.get("banned")]
+    return [uid] if uid in users_db else []
+
+
 def start_admin_server() -> None:
     import threading
-    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from urllib.parse import urlparse
 
     class Handler(BaseHTTPRequestHandler):
@@ -1028,6 +1278,43 @@ def start_admin_server() -> None:
                     return _json(self, fut.result(timeout=120))
                 except Exception as e:
                     return _json(self, {"error": str(e)}, 500)
+            if path == "/api/message":
+                text = str(body.get("text", "")).strip()
+                uid = str(body.get("uid", ""))
+                if not text:
+                    return _json(self, {"error": "empty text"}, 400)
+                targets = _target_uids(uid)
+                if not targets:
+                    return _json(self, {"error": "no targets"}, 404)
+                if APP_LOOP is None or BOT is None:
+                    return _json(self, {"error": "bot not ready"}, 503)
+                import asyncio
+                try:
+                    fut = asyncio.run_coroutine_threadsafe(_do_message(targets, text), APP_LOOP)
+                    return _json(self, fut.result(timeout=120))
+                except Exception as e:
+                    return _json(self, {"error": str(e)}, 500)
+            if path == "/api/send_media":
+                uid = str(body.get("uid", ""))
+                kind = str(body.get("kind", ""))
+                data_b64 = str(body.get("data_b64", ""))
+                filename = str(body.get("filename", "file"))
+                caption = str(body.get("caption", ""))
+                if kind not in ("photo", "video", "voice", "audio") or not data_b64:
+                    return _json(self, {"error": "bad request"}, 400)
+                targets = _target_uids(uid)
+                if not targets:
+                    return _json(self, {"error": "no targets"}, 404)
+                if APP_LOOP is None or BOT is None:
+                    return _json(self, {"error": "bot not ready"}, 503)
+                import asyncio, base64
+                try:
+                    data = base64.b64decode(data_b64)
+                    fut = asyncio.run_coroutine_threadsafe(
+                        _do_send_media(targets, kind, data, filename, caption), APP_LOOP)
+                    return _json(self, fut.result(timeout=300))
+                except Exception as e:
+                    return _json(self, {"error": str(e)}, 500)
             return _send(self, 404, b"Not found", "text/plain")
 
         def log_message(self, *args):
@@ -1035,7 +1322,7 @@ def start_admin_server() -> None:
 
     port = int(os.environ.get("PORT", "8000"))
     threading.Thread(
-        target=lambda: HTTPServer(("0.0.0.0", port), Handler).serve_forever(),
+        target=lambda: ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever(),
         daemon=True,
     ).start()
     logger.info("Admin server on port %d", port)
@@ -1067,6 +1354,9 @@ def main() -> None:
     app.add_handler(CommandHandler("broadcast", broadcast_cmd))
     app.add_handler(CallbackQueryHandler(on_mode_button, pattern="^mode_"))
     app.add_handler(MessageHandler(filters.VOICE, on_voice))
+    app.add_handler(MessageHandler(filters.VIDEO, on_video))
+    app.add_handler(MessageHandler(filters.AUDIO, on_audio))
+    app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     if app.job_queue:

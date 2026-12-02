@@ -2,3 +2,4 @@ python-telegram-bot>=21.0
 python-dotenv>=1.0
 groq>=0.11
 edge-tts>=6.1
+pypdf>=4.0
