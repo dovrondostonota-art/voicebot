@@ -959,7 +959,13 @@ def _send(handler, code: int, body: bytes, ctype: str) -> None:
 
 def _json(handler, obj, code: int = 200) -> None:
     import json
-    _send(handler, code, json.dumps(obj, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+    body = json.dumps(obj, ensure_ascii=False).encode()
+    handler.send_response(code)
+    handler.send_header("Content-Type", "application/json; charset=utf-8")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.send_header("Cache-Control", "no-store")
+    handler.end_headers()
+    handler.wfile.write(body)
 
 
 ADMIN_HTML = """<!DOCTYPE html>
@@ -1223,7 +1229,14 @@ def start_admin_server() -> None:
             if not _admin_check(self):
                 return _send(self, 403, b"Forbidden", "text/plain")
             if path == "/admin":
-                return _send(self, 200, ADMIN_HTML.encode(), "text/html; charset=utf-8")
+                body = ADMIN_HTML.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store, must-revalidate")
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if path == "/api/stats":
                 import time as _t
                 today = _t.strftime("%Y-%m-%d")
