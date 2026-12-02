@@ -1216,6 +1216,160 @@ def _target_uids(uid: str) -> list:
     return [uid] if uid in users_db else []
 
 
+# ---- server-rendered admin pages (no JS required for navigation) ----
+PAGE_CSS = """
+*{box-sizing:border-box;margin:0;font-family:system-ui,sans-serif}
+body{background:#0f172a;color:#e2e8f0;padding:16px;max-width:900px;margin:0 auto}
+h1{font-size:20px;margin-bottom:12px}
+nav{display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap}
+nav a{background:#1e293b;color:#e2e8f0;border:1px solid #334155;padding:8px 14px;border-radius:8px;text-decoration:none;font-size:14px}
+nav a.on{background:#3b82f6;border-color:#3b82f6}
+.card{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:16px;margin-bottom:12px}
+.stat{display:inline-block;background:#0f172a;border-radius:8px;padding:10px 16px;margin:4px;font-size:14px}
+.stat b{color:#60a5fa;font-size:20px;display:block}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:8px;text-align:left;border-bottom:1px solid #334155}
+.tag{padding:2px 8px;border-radius:10px;font-size:11px}
+.ban{background:#7f1d1d}.ok{background:#14532d}
+button,.btn{padding:8px 14px;border:none;border-radius:8px;cursor:pointer;font-size:13px;background:#3b82f6;color:#fff;text-decoration:none;display:inline-block}
+button.sm{padding:4px 10px;font-size:12px}
+button.danger{background:#dc2626}button.good{background:#16a34a}button.gray{background:#475569}
+input,textarea,select{width:100%;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:8px;padding:10px;margin:6px 0;font-size:14px}
+.msg{margin-top:8px;font-size:13px;color:#86efac}
+form.inline{display:inline}
+"""
+
+
+def _esc(s) -> str:
+    import html as _h
+    return _h.escape(str(s or ""))
+
+
+def _page(key: str, active: str, title: str, body: str) -> bytes:
+    links = [
+        ("dash", "📊 Bosh sahifa"), ("users", "👥 Foydalanuvchilar"),
+        ("bc", "📢 Broadcast"), ("set", "⚙️ Sozlamalar"),
+    ]
+    nav = "".join(
+        f'<a href="/admin/{s}?key={_esc(key)}" class="{"on" if s == active else ""}">{label}</a>'
+        for s, label in links
+    )
+    return f"""<!DOCTYPE html><html lang="uz"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{_esc(title)}</title><style>{PAGE_CSS}</style></head>
+<body><h1>🎙 Voice Bot Admin</h1><nav>{nav}</nav>{body}</body></html>""".encode()
+
+
+def _stats_html(key: str) -> bytes:
+    import time as _t
+    today = _t.strftime("%Y-%m-%d")
+    active_today = sum(1 for u in users_db.values() if (u.get("last_seen") or "").startswith(today))
+    body = f"""<div class="card">
+<div class="stat"><b>{len(users_db)}</b>Jami foydalanuvchilar</div>
+<div class="stat"><b>{sum(1 for u in users_db.values() if u.get('banned'))}</b>Banlangan</div>
+<div class="stat"><b>{sum(u.get('messages', 0) for u in users_db.values())}</b>Jami xabarlar</div>
+<div class="stat"><b>{active_today}</b>Bugun faol</div>
+<div class="stat"><b>{_esc(get_orpheus_voice())}</b>Joriy ovoz</div></div>"""
+    return _page(key, "dash", "Bosh sahifa", body)
+
+
+def _users_html(key: str) -> bytes:
+    rows = ""
+    for u in _users_payload():
+        name = _esc(u["first_name"]) + (f" @{_esc(u['username'])}" if u["username"] else "")
+        banned = u["banned"]
+        act = (
+            f'<form class="inline" method="post" action="/admin/unban?key={_esc(key)}"><input type="hidden" name="uid" value="{_esc(u["id"])}"><button class="sm good">Unban</button></form>'
+            if banned else
+            f'<form class="inline" method="post" action="/admin/ban?key={_esc(key)}"><input type="hidden" name="uid" value="{_esc(u["id"])}"><button class="sm danger">Ban</button></form>'
+        )
+        rows += (f"<tr><td>{name}<br><small style='color:#94a3b8'>{_esc(u['id'])}</small></td>"
+                 f"<td>{u['messages']}</td><td>{_esc(u['last_seen'] or '')}</td>"
+                 f"<td>{'<span class=tag ban>BAN</span>' if banned else '<span class=tag ok>OK</span>'}</td>"
+                 f"<td><a class='btn sm' style='background:#1e40af' href='/admin/compose?uid={_esc(u['id'])}&key={_esc(key)}'>✉️ Xabar</a> {act}</td></tr>")
+    body = (f"<div class='card'><table><tr><th>Foydalanuvchi</th><th>Xabarlar</th>"
+            f"<th>So'nggi faoliyat</th><th>Holat</th><th></th></tr>{rows}</table></div>")
+    return _page(key, "users", "Foydalanuvchilar", body)
+
+
+def _bc_html(key: str, done: str = "") -> bytes:
+    msg = f'<div class="msg">{_esc(done)}</div>' if done else ""
+    body = f"""<div class="card"><h3>📢 Broadcast — barcha foydalanuvchilarga</h3>
+<form method="post" action="/admin/broadcast?key={_esc(key)}">
+<textarea name="text" rows="4" required placeholder="Xabar matni..."></textarea>
+<button type="submit">Yuborish</button></form>{msg}</div>"""
+    return _page(key, "bc", "Broadcast", body)
+
+
+def _settings_html(key: str, saved: bool = False) -> bytes:
+    opts = "".join(
+        f'<option value="{_esc(v)}"{" selected" if v == get_orpheus_voice() else ""}>{_esc(v)}</option>'
+        for v in ORPHEUS_VOICES
+    )
+    msg = '<div class="msg">Saqlandi ✓</div>' if saved else ""
+    body = f"""<div class="card"><h3>⚙️ Bot sozlamalari</h3>
+<form method="post" action="/admin/voice?key={_esc(key)}">
+<label>Orpheus ovozi (inglizcha TTS):</label>
+<select name="voice">{opts}</select>
+<button type="submit">Saqlash</button></form>{msg}</div>"""
+    return _page(key, "set", "Sozlamalar", body)
+
+
+COMPOSE_JS = """
+<script>
+const KEY=new URLSearchParams(location.search).get('key')||'';
+const UID=new URLSearchParams(location.search).get('uid')||'';
+function b64(f){return new Promise(res=>{const r=new FileReader();r.onload=()=>res(r.result.split(',')[1]);r.readAsDataURL(f)})}
+function kindOf(m){if(m.startsWith('image/'))return'photo';if(m.startsWith('video/'))return'video';return'voice'}
+let rec=null,chunks=[],blob=null;
+async function toggleRec(){
+ if(rec&&rec.state==='recording'){rec.stop();return}
+ try{const st=await navigator.mediaDevices.getUserMedia({audio:true});
+ chunks=[];rec=new MediaRecorder(st);
+ rec.ondataavailable=e=>chunks.push(e.data);
+ rec.onstop=()=>{st.getTracks().forEach(t=>t.stop());blob=new Blob(chunks,{type:'audio/webm'});
+  document.getElementById('rs').textContent='Ovoz yozildi ✓';};
+ rec.start();document.getElementById('rs').textContent='🔴 Yozilmoqda...';
+ document.getElementById('rb').textContent="To'xtatish";}
+ catch(e){document.getElementById('rs').textContent='Mic ruxsati kerak: '+e;}}
+async function sendIt(){
+ const text=document.getElementById('txt').value.trim();
+ const f=document.getElementById('fl').files[0];
+ const m=document.getElementById('cpMsg');m.textContent='Yuborilmoqda...';
+ try{
+  if(blob&&!f){const r=await fetch('/api/send_media?key='+KEY,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:UID,kind:'voice',data_b64:await b64(blob),filename:'v.webm',caption:text})});const j=await r.json();m.textContent='Ovoz: '+j.sent+' ✓';}
+  else if(f){const r=await fetch('/api/send_media?key='+KEY,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:UID,kind:kindOf(f.type),data_b64:await b64(f),filename:f.name,caption:text})});const j=await r.json();m.textContent='Fayl: '+j.sent+' ✓';}
+  else{const r=await fetch('/api/message?key='+KEY,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:UID,text})});const j=await r.json();m.textContent='Xabar: '+j.sent+' ✓';}
+  blob=null;document.getElementById('rs').textContent='';
+ }catch(e){m.textContent='Xato: '+e;}}
+</script>"""
+
+
+def _compose_html(key: str, uid: str, done: str = "") -> bytes:
+    target = users_db.get(uid, {})
+    name = _esc(target.get("first_name", "")) + (f" @{_esc(target['username'])}" if target.get("username") else "")
+    body = f"""<div class="card"><h3>✉️ Xabar → {_esc(uid)} {name}</h3>
+<p style="font-size:12px;color:#94a3b8;margin-bottom:8px">Matn, fayl (rasm/video/audio) yoki ovozli xabar yuborish</p>
+<form method="post" action="/admin/message?key={_esc(key)}">
+<input type="hidden" name="uid" value="{_esc(uid)}">
+<textarea id="txt" name="text" rows="3" placeholder="Xabar matni (ixtiyoriy)"></textarea>
+<button type="submit">Yuborish (matn)</button>
+<a class="btn gray" href="/admin/users?key={_esc(key)}">← Orqaga</a>
+<div class="msg" id="cpMsg">{_esc(done)}</div></form>
+<input type="file" id="fl" accept="image/*,video/*,audio/*">
+<div style="display:flex;gap:8px;align-items:center;margin:6px 0">
+<button type="button" id="rb" onclick="toggleRec()">🎤 Ovoz yozish</button>
+<span id="rs" style="font-size:12px"></span>
+<button type="button" onclick="sendIt()">Yuborish (fayl/ovoz)</button></div></div>{COMPOSE_JS}"""
+    # nav'da users active bo'lishi uchun maxsus page
+    links = [("users", "👥 Foydalanuvchilar")]
+    nav = "".join(f'<a href="/admin/{s}?key={_esc(key)}" class="on">{l}</a>' for s, l in links)
+    return f"""<!DOCTYPE html><html lang="uz"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Xabar yuborish</title><style>{PAGE_CSS}</style></head>
+<body><h1>🎙 Voice Bot Admin</h1><nav>{nav}</nav>{body}</body></html>""".encode()
+
+
 def start_admin_server() -> None:
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1228,15 +1382,20 @@ def start_admin_server() -> None:
                 return _send(self, 200, b"ok", "text/plain")
             if not _admin_check(self):
                 return _send(self, 403, b"Forbidden", "text/plain")
-            if path == "/admin":
-                body = ADMIN_HTML.encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store, must-revalidate")
-                self.end_headers()
-                self.wfile.write(body)
-                return
+            if path == "/admin" or path.startswith("/admin/"):
+                from urllib.parse import parse_qs
+                qs = parse_qs(urlparse(self.path).query)
+                key = qs.get("key", [""])[0]
+                sub = path[len("/admin"):].strip("/") or "dash"
+                if sub == "users":
+                    return _send(self, 200, _users_html(key), "text/html; charset=utf-8")
+                if sub == "bc":
+                    return _send(self, 200, _bc_html(key, qs.get("done", [""])[0]), "text/html; charset=utf-8")
+                if sub == "set":
+                    return _send(self, 200, _settings_html(key, qs.get("saved", [""])[0] == "1"), "text/html; charset=utf-8")
+                if sub == "compose":
+                    return _send(self, 200, _compose_html(key, qs.get("uid", [""])[0], qs.get("done", [""])[0]), "text/html; charset=utf-8")
+                return _send(self, 200, _stats_html(key), "text/html; charset=utf-8")
             if path == "/api/stats":
                 import time as _t
                 today = _t.strftime("%Y-%m-%d")
@@ -1258,10 +1417,59 @@ def start_admin_server() -> None:
             path = urlparse(self.path).path
             if not _admin_check(self):
                 return _send(self, 403, b"Forbidden", "text/plain")
+            ctype = self.headers.get("Content-Type", "")
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+            # HTML form posts (admin pages)
+            if "application/x-www-form-urlencoded" in ctype:
+                from urllib.parse import parse_qs
+                form = {k: v[0] for k, v in parse_qs(raw.decode("utf-8", "replace")).items()}
+                key = form.get("key", "")
+                def _redir(loc):
+                    self.send_response(303)
+                    self.send_header("Location", loc)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                if path == "/admin/ban" or path == "/admin/unban":
+                    uid = str(form.get("uid", ""))
+                    if uid in users_db:
+                        users_db[uid]["banned"] = (path == "/admin/ban")
+                        save_users()
+                    return _redir(f"/admin/users?key={key}")
+                if path == "/admin/voice":
+                    v = str(form.get("voice", ""))
+                    if v in ORPHEUS_VOICES:
+                        set_orpheus_voice(v)
+                    return _redir(f"/admin/set?key={key}&saved=1")
+                if path == "/admin/broadcast":
+                    text = str(form.get("text", "")).strip()
+                    done = "empty"
+                    if text and APP_LOOP is not None and BOT is not None:
+                        import asyncio
+                        try:
+                            fut = asyncio.run_coroutine_threadsafe(_do_broadcast(text), APP_LOOP)
+                            r = fut.result(timeout=300)
+                            done = f"Yuborildi: {r['sent']}, xato: {r['failed']}"
+                        except Exception as e:
+                            done = f"Xato: {e}"
+                    return _redir(f"/admin/bc?key={key}&done={done}")
+                if path == "/admin/message":
+                    uid = str(form.get("uid", ""))
+                    text = str(form.get("text", "")).strip()
+                    done = "empty"
+                    if text and APP_LOOP is not None and BOT is not None:
+                        import asyncio
+                        try:
+                            fut = asyncio.run_coroutine_threadsafe(_do_message(_target_uids(uid), text), APP_LOOP)
+                            r = fut.result(timeout=120)
+                            done = f"Yuborildi: {r['sent']}, xato: {r['failed']}"
+                        except Exception as e:
+                            done = f"Xato: {e}"
+                    return _redir(f"/admin/compose?uid={uid}&key={key}&done={done}")
+                return _send(self, 404, b"Not found", "text/plain")
             try:
-                length = int(self.headers.get("Content-Length") or 0)
                 import json
-                body = json.loads(self.rfile.read(length) or b"{}")
+                body = json.loads(raw or b"{}")
             except Exception:
                 return _json(self, {"error": "bad json"}, 400)
             if path == "/api/ban":
