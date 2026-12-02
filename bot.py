@@ -1294,10 +1294,19 @@ def _users_html(key: str) -> bytes:
 
 def _bc_html(key: str, done: str = "") -> bytes:
     msg = f'<div class="msg">{_esc(done)}</div>' if done else ""
-    body = f"""<div class="card"><h3>📢 Broadcast — barcha foydalanuvchilarga</h3>
+    body = f"""<div class="card"><h3>📢 Broadcast — barcha foydalanuvchilarga matn</h3>
 <form method="post" action="/admin/broadcast?key={_esc(key)}">
 <textarea name="text" rows="4" required placeholder="Xabar matni..."></textarea>
-<button type="submit">Yuborish</button></form>{msg}</div>"""
+<button type="submit">Yuborish</button></form>{msg}</div>
+<div class="card"><h3>📎 Broadcast — fayl/ovoz bilan (barcha userlarga)</h3>
+<p style="font-size:12px;color:#94a3b8;margin-bottom:8px">Rasm, video, audio yoki yozilgan ovoz — hammaga yuboriladi</p>
+<textarea id="txt" rows="2" placeholder="Caption (ixtiyoriy)"></textarea>
+<input type="file" id="fl" accept="image/*,video/*,audio/*">
+<div style="display:flex;gap:8px;align-items:center;margin:6px 0">
+<button type="button" id="rb" onclick="toggleRec()">🎤 Ovoz yozish</button>
+<span id="rs" style="font-size:12px"></span>
+<button type="button" onclick="sendIt()">Yuborish (fayl/ovoz)</button></div>
+<div class="msg" id="cpMsg"></div></div>{BC_JS}"""
     return _page(key, "bc", "Broadcast", body)
 
 
@@ -1343,6 +1352,11 @@ async function sendIt(){
   blob=null;document.getElementById('rs').textContent='';
  }catch(e){m.textContent='Xato: '+e;}}
 </script>"""
+
+BC_JS = COMPOSE_JS.replace(
+    "const UID=new URLSearchParams(location.search).get('uid')||'';",
+    "const UID='all';",
+)
 
 
 def _compose_html(key: str, uid: str, done: str = "") -> bytes:
