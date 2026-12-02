@@ -104,6 +104,8 @@ def remote_load() -> None:
         voice = remote.get("voice")
         if voice in ORPHEUS_VOICES:
             set_orpheus_voice(voice)
+        for uid, entries in remote.get("chatlog", {}).items():
+            chatlog[str(uid)] = entries[-CHATLOG_MAX:]
         logger.info("Gist sync loaded: %d users", len(remote.get("users", {})))
     except Exception as e:
         logger.warning("Gist load failed: %s", e)
@@ -114,7 +116,7 @@ def remote_save() -> None:
         return
     try:
         import json
-        payload = {"users": users_db, "voice": get_orpheus_voice()}
+        payload = {"users": users_db, "voice": get_orpheus_voice(), "chatlog": chatlog}
         _gist_request("PATCH", {"files": {"data.json": {"content": json.dumps(payload, ensure_ascii=False)}}})
     except Exception as e:
         logger.warning("Gist save failed: %s", e)
@@ -246,6 +248,48 @@ def load_history() -> None:
         histories = {int(uid): langs for uid, langs in raw.items()}
     except Exception:
         histories = {}
+
+
+# per-user chat log for admin panel: uid -> [{ts, from, kind, text}]
+CHATLOG_FILE = os.path.join(BASE_DIR, "chatlog.json")
+CHATLOG_MAX = 50
+chatlog: dict[str, list[dict]] = {}
+KIND_ICONS = {"text": "💬", "voice": "🎤", "photo": "🖼", "video": "🎬", "audio": "🎵", "document": "📄"}
+
+
+def log_chat(uid, sender: str, kind: str, text: str) -> None:
+    import time
+    uid = str(uid)
+    e = chatlog.setdefault(uid, [])
+    e.append({
+        "ts": time.strftime("%Y-%m-%d %H:%M"),
+        "from": sender,
+        "kind": kind,
+        "text": (text or "")[:1500],
+    })
+    if len(e) > CHATLOG_MAX:
+        del e[:-CHATLOG_MAX]
+    save_chatlog()
+    mark_dirty()
+
+
+def save_chatlog() -> None:
+    try:
+        import json
+        with open(CHATLOG_FILE, "w", encoding="utf-8") as f:
+            json.dump(chatlog, f, ensure_ascii=False)
+    except Exception as e:
+        logger.warning("Could not save chatlog: %s", e)
+
+
+def load_chatlog() -> None:
+    global chatlog
+    try:
+        import json
+        with open(CHATLOG_FILE, "r", encoding="utf-8") as f:
+            chatlog = json.load(f)
+    except Exception:
+        chatlog = {}
 
 
 def get_mode(user_id: int) -> str:
@@ -456,6 +500,7 @@ async def send_ai_response(update: Update, context: ContextTypes.DEFAULT_TYPE, u
     status = await update.message.reply_text("...")
     try:
         reply = await ai_reply(update.effective_user.id, user_text, reply_lang)
+        log_chat(update.effective_user.id, "bot", "text", reply)
         await status.edit_text(f"{reply}")
         voice_file = await text_to_speech(reply, reply_lang)
         await send_voice_file(update, context, voice_file)
@@ -470,6 +515,7 @@ async def send_translation(update: Update, context: ContextTypes.DEFAULT_TYPE, s
     try:
         translated, target = await translate_auto(source_text)
         lang_name = LANG_NAMES[target]
+        log_chat(update.effective_user.id, "bot", "text", f"{lang_name}: {translated}")
         await status.edit_text(f"{lang_name}: {translated}\n\nOriginal: {source_text}")
         voice_file = await text_to_speech(translated, target)
         await send_voice_file(update, context, voice_file)
@@ -479,7 +525,8 @@ async def send_translation(update: Update, context: ContextTypes.DEFAULT_TYPE, s
         await notify_admin(context, f"Translation error: {e}")
 
 
-async def route_message(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+async def route_message(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, kind: str = "text") -> None:
+    log_chat(update.effective_user.id, "user", kind, text)
     mode = get_mode(update.effective_user.id)
     if mode == "translate":
         await send_translation(update, context, text)
@@ -675,7 +722,7 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
         mode = get_mode(update.effective_user.id)
         await status.delete()
-        await route_message(update, context, transcript)
+        await route_message(update, context, transcript, "voice")
     except Exception as e:
         logger.exception("Voice error")
         await status.edit_text(f"Error: {e}")
@@ -708,6 +755,7 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         reply_lang = "uz" if mode == "chat_uz" else "en"
         system = SYSTEM_PROMPT_EN if reply_lang == "en" else SYSTEM_PROMPT_UZ
         caption = update.message.caption or "What do you see in this image?"
+        log_chat(update.effective_user.id, "user", "photo", f"[Photo] {update.message.caption or ''}".strip())
 
         resp = client.chat.completions.create(
             model=VISION_MODEL,
@@ -724,6 +772,7 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             max_tokens=1024,
         )
         reply = resp.choices[0].message.content.strip()
+        log_chat(update.effective_user.id, "bot", "photo", reply)
         await status.edit_text(reply)
         voice_file = await text_to_speech(reply, reply_lang)
         await send_voice_file(update, context, voice_file)
@@ -769,7 +818,7 @@ async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await status.delete()
         caption = update.message.caption or ""
         text = f"{caption}\n{transcript}".strip() if caption else transcript
-        await route_message(update, context, text)
+        await route_message(update, context, text, "video")
     except Exception as e:
         logger.exception("Video error")
         await status.edit_text(f"Error: {e}")
@@ -802,7 +851,7 @@ async def on_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await status.edit_text("Sorry, I couldn't understand the audio.")
             return
         await status.delete()
-        await route_message(update, context, transcript)
+        await route_message(update, context, transcript, "audio")
     except Exception as e:
         logger.exception("Audio error")
         await status.edit_text(f"Error: {e}")
@@ -843,7 +892,7 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await status.edit_text("Fayldan matn topilmadi.")
             return
         await status.delete()
-        await route_message(update, context, f"[File: {name}]\n{text}")
+        await route_message(update, context, f"[File: {name}]\n{text}", "document")
     except Exception as e:
         logger.exception("Document error")
         await status.edit_text(f"Error: {e}")
@@ -1089,7 +1138,7 @@ document.getElementById('users').addEventListener('click',e=>{
  else if(b.dataset.act==='ban') ban(b.dataset.uid);
  else if(b.dataset.act==='unban') unban(b.dataset.uid);});
 function fileToB64(f){return new Promise(res=>{const r=new FileReader();r.onload=()=>res(r.result.split(',')[1]);r.readAsDataURL(f)})}
-function kindOf(mime,name){if(mime.startsWith('image/'))return'photo';if(mime.startsWith('video/'))return'video';return'voice'}
+function kindOf(mime,name){if(mime.startsWith('image/'))return'photo';if(mime.startsWith('video/'))return'video';if(mime.startsWith('audio/'))return(/webm|ogg|opus/.test(mime)?'voice':'audio');return'voice'}
 async function toggleRec(){
  if(mediaRecorder&&mediaRecorder.state==='recording'){mediaRecorder.stop();return}
  try{const stream=await navigator.mediaDevices.getUserMedia({audio:true});
@@ -1236,6 +1285,9 @@ button.sm{padding:4px 10px;font-size:12px}
 button.danger{background:#dc2626}button.good{background:#16a34a}button.gray{background:#475569}
 input,textarea,select{width:100%;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:8px;padding:10px;margin:6px 0;font-size:14px}
 .msg{margin-top:8px;font-size:13px;color:#86efac}
+.msgrow{padding:6px 10px;border-radius:8px;margin:4px 0;font-size:13px;white-space:pre-wrap;word-break:break-word}
+.msgrow.me{background:#1e3a5f}
+.msgrow.bot{background:#0f172a;border:1px solid #334155}
 form.inline{display:inline}
 """
 
@@ -1329,7 +1381,8 @@ COMPOSE_JS = """
 const KEY=new URLSearchParams(location.search).get('key')||'';
 const UID=new URLSearchParams(location.search).get('uid')||'';
 function b64(f){return new Promise(res=>{const r=new FileReader();r.onload=()=>res(r.result.split(',')[1]);r.readAsDataURL(f)})}
-function kindOf(m){if(m.startsWith('image/'))return'photo';if(m.startsWith('video/'))return'video';return'voice'}
+function kindOf(m){if(m.startsWith('image/'))return'photo';if(m.startsWith('video/'))return'video';if(m.startsWith('audio/'))return(/webm|ogg|opus/.test(m)?'voice':'audio');return'voice'}
+const MAX_MB=45;
 let rec=null,chunks=[],blob=null;
 async function toggleRec(){
  if(rec&&rec.state==='recording'){rec.stop();return}
@@ -1345,6 +1398,8 @@ async function sendIt(){
  const text=document.getElementById('txt').value.trim();
  const f=document.getElementById('fl').files[0];
  const m=document.getElementById('cpMsg');m.textContent='Yuborilmoqda...';
+ if(f&&f.size>MAX_MB*1024*1024){m.textContent='Fayl juda katta (max '+MAX_MB+'MB)';return}
+ if(blob&&blob.size>MAX_MB*1024*1024){m.textContent='Ovoz juda katta (max '+MAX_MB+'MB)';return}
  try{
   if(blob&&!f){const r=await fetch('/api/send_media?key='+KEY,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:UID,kind:'voice',data_b64:await b64(blob),filename:'v.webm',caption:text})});const j=await r.json();m.textContent='Ovoz: '+j.sent+' ✓';}
   else if(f){const r=await fetch('/api/send_media?key='+KEY,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:UID,kind:kindOf(f.type),data_b64:await b64(f),filename:f.name,caption:text})});const j=await r.json();m.textContent='Fayl: '+j.sent+' ✓';}
@@ -1359,10 +1414,24 @@ BC_JS = COMPOSE_JS.replace(
 )
 
 
+def _history_block_html(uid: str) -> str:
+    entries = chatlog.get(str(uid), [])[-30:]
+    if not entries:
+        return '<p style="font-size:12px;color:#94a3b8">Suhbat tarixi topilmadi</p>'
+    return "".join(
+        f'<div class="msgrow {"me" if e.get("from") == "user" else "bot"}">'
+        f'<small style="color:#94a3b8">{_esc(e.get("ts", ""))} {_esc(KIND_ICONS.get(e.get("kind"), "💬"))}</small><br>'
+        f'<b>{"👤" if e.get("from") == "user" else "🤖"}</b> {_esc(e.get("text", ""))}</div>'
+        for e in entries
+    )
+
+
 def _compose_html(key: str, uid: str, done: str = "") -> bytes:
     target = users_db.get(uid, {})
     name = _esc(target.get("first_name", "")) + (f" @{_esc(target['username'])}" if target.get("username") else "")
-    body = f"""<div class="card"><h3>✉️ Xabar → {_esc(uid)} {name}</h3>
+    hist = _history_block_html(uid)
+    body = f"""<div class="card"><h3>💬 Suhbat tarixi — {_esc(uid)}</h3>{hist}</div>
+<div class="card"><h3>✉️ Xabar → {_esc(uid)} {name}</h3>
 <p style="font-size:12px;color:#94a3b8;margin-bottom:8px">Matn, fayl (rasm/video/audio) yoki ovozli xabar yuborish</p>
 <form method="post" action="/admin/message?key={_esc(key)}">
 <input type="hidden" name="uid" value="{_esc(uid)}">
@@ -1578,6 +1647,7 @@ async def _post_init(app: "Application") -> None:
 def main() -> None:
     load_users()
     load_history()
+    load_chatlog()
     remote_load()
     start_sync_thread()
     start_admin_server()
