@@ -1,0 +1,16 @@
+.env
+*.apk
+android/
+deploy/
+__pycache__/
+*.pyc
+jdk-*/
+hf_cache/
+tmp_media/
+*.wav
+*.mp3
+users.json
+history.json
+admin_token.txt
+bot.lock
+nohup.out

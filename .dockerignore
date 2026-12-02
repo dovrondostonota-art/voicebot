@@ -1,0 +1,7 @@
+.env
+*.apk
+android/
+deploy/
+__pycache__/
+*.pyc
+.git/
