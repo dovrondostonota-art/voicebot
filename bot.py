@@ -61,6 +61,82 @@ def load_users() -> None:
         users_db = {}
 
 
+# ---- persistence via GitHub Gist (survives Render redeploys) ----
+GIST_ID = os.environ.get("GIST_ID", "")
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
+_sync_dirty = False
+
+
+def mark_dirty() -> None:
+    global _sync_dirty
+    _sync_dirty = True
+
+
+def _gist_request(method: str, payload: dict | None = None):
+    import json
+    import urllib.request
+    url = f"https://api.github.com/gists/{GIST_ID}"
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(
+        url, data=data, method=method,
+        headers={
+            "Authorization": f"Bearer {GITHUB_TOKEN}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+        },
+    )
+    return json.loads(urllib.request.urlopen(req, timeout=20).read())
+
+
+def remote_load() -> None:
+    """Load users_db + voice from the gist (source of truth on Render)."""
+    if not (GIST_ID and GITHUB_TOKEN):
+        return
+    try:
+        data = _gist_request("GET")
+        import json
+        content = data["files"]["data.json"]["content"]
+        remote = json.loads(content)
+        for uid, u in remote.get("users", {}).items():
+            merged = dict(users_db.get(uid, {}))
+            merged.update(u)
+            users_db[uid] = merged
+        voice = remote.get("voice")
+        if voice in ORPHEUS_VOICES:
+            set_orpheus_voice(voice)
+        logger.info("Gist sync loaded: %d users", len(remote.get("users", {})))
+    except Exception as e:
+        logger.warning("Gist load failed: %s", e)
+
+
+def remote_save() -> None:
+    if not (GIST_ID and GITHUB_TOKEN):
+        return
+    try:
+        import json
+        payload = {"users": users_db, "voice": get_orpheus_voice()}
+        _gist_request("PATCH", {"files": {"data.json": {"content": json.dumps(payload, ensure_ascii=False)}}})
+    except Exception as e:
+        logger.warning("Gist save failed: %s", e)
+
+
+def _sync_loop() -> None:
+    import time
+    global _sync_dirty
+    while True:
+        time.sleep(20)
+        if _sync_dirty:
+            _sync_dirty = False
+            remote_save()
+
+
+def start_sync_thread() -> None:
+    if not (GIST_ID and GITHUB_TOKEN):
+        return
+    import threading
+    threading.Thread(target=_sync_loop, daemon=True).start()
+
+
 def save_users() -> None:
     try:
         import json
@@ -68,6 +144,7 @@ def save_users() -> None:
             json.dump(users_db, f, ensure_ascii=False, indent=2)
     except Exception as e:
         logger.warning("Could not save users.json: %s", e)
+    mark_dirty()
 
 
 def record_user(update: Update) -> None:
@@ -106,6 +183,7 @@ def get_orpheus_voice() -> str:
 def set_orpheus_voice(voice: str) -> None:
     with open(VOICE_FILE, "w", encoding="utf-8") as f:
         f.write(voice)
+    mark_dirty()
 
 
 def is_banned(user_id: int) -> bool:
@@ -721,15 +799,236 @@ async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await update.message.reply_text(f"Broadcast done: {sent} sent, {failed} failed.")
 
 
-def start_health_server() -> None:
+# ---- Admin HTTP server (health + admin panel + JSON API) ----
+ADMIN_KEY = os.environ.get("ADMIN_KEY", "")
+if not ADMIN_KEY:
+    try:
+        with open(os.path.join(BASE_DIR, "admin_token.txt"), "r", encoding="utf-8") as f:
+            ADMIN_KEY = f.read().strip()
+    except Exception:
+        ADMIN_KEY = ""
+
+APP_LOOP = None
+BOT = None
+
+
+def _admin_check(handler) -> bool:
+    from urllib.parse import urlparse, parse_qs
+    qs = parse_qs(urlparse(handler.path).query)
+    key = qs.get("key", [""])[0]
+    auth = handler.headers.get("Authorization", "")
+    return bool(ADMIN_KEY) and (key == ADMIN_KEY or auth == f"Bearer {ADMIN_KEY}")
+
+
+def _send(handler, code: int, body: bytes, ctype: str) -> None:
+    handler.send_response(code)
+    handler.send_header("Content-Type", ctype)
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+def _json(handler, obj, code: int = 200) -> None:
+    import json
+    _send(handler, code, json.dumps(obj, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+
+
+ADMIN_HTML = """<!DOCTYPE html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voice Bot Admin</title>
+<style>
+*{box-sizing:border-box;margin:0;font-family:system-ui,sans-serif}
+body{background:#0f172a;color:#e2e8f0;padding:16px}
+h1{font-size:20px;margin-bottom:12px}
+nav{display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap}
+nav button{background:#1e293b;color:#e2e8f0;border:1px solid #334155;padding:8px 16px;border-radius:8px;cursor:pointer}
+nav button.active{background:#3b82f6;border-color:#3b82f6}
+.card{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:16px;margin-bottom:12px}
+.stat{display:inline-block;background:#0f172a;border-radius:8px;padding:10px 16px;margin:4px;font-size:14px}
+.stat b{color:#60a5fa;font-size:20px;display:block}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:8px;text-align:left;border-bottom:1px solid #334155}
+.tag{padding:2px 8px;border-radius:10px;font-size:11px}
+.ban{background:#7f1d1d}.ok{background:#14532d}
+button.act{padding:4px 10px;border:none;border-radius:6px;cursor:pointer;font-size:12px}
+button.banbtn{background:#dc2626;color:#fff}
+button.unbanbtn{background:#16a34a;color:#fff}
+input,textarea,select{width:100%;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:8px;padding:10px;margin:6px 0}
+.btn{background:#3b82f6;color:#fff;border:none;padding:10px 18px;border-radius:8px;cursor:pointer;width:100%}
+.msg{margin-top:8px;font-size:13px}
+.hide{display:none}
+</style>
+</head>
+<body>
+<h1>🎙 Voice Bot Admin</h1>
+<nav>
+<button class="active" onclick="tab('dash',this)">📊 Bosh sahifa</button>
+<button onclick="tab('users',this)">👥 Foydalanuvchilar</button>
+<button onclick="tab('bc',this)">📢 Broadcast</button>
+<button onclick="tab('set',this)">⚙️ Sozlamalar</button>
+</nav>
+<div id="dash" class="tab"></div>
+<div id="users" class="tab hide"></div>
+<div id="bc" class="tab hide">
+<div class="card">
+<h3>📢 Broadcast — barcha foydalanuvchilarga xabar</h3>
+<textarea id="bcText" rows="4" placeholder="Xabar matni..."></textarea>
+<button class="btn" onclick="doBroadcast()">Yuborish</button>
+<div class="msg" id="bcMsg"></div>
+</div></div>
+<div id="set" class="tab hide">
+<div class="card">
+<h3>⚙️ Bot sozlamalari</h3>
+<label>Orpheus ovozi (inglizcha TTS):</label>
+<select id="voiceSel"></select>
+<button class="btn" onclick="setVoice()">Saqlash</button>
+<div class="msg" id="setMsg"></div>
+</div></div>
+<script>
+const KEY=new URLSearchParams(location.search).get('key')||'';
+const API='/api/';
+async function api(p,opt){const r=await fetch(API+p+'?key='+KEY,opt||{});return r.json()}
+function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+function tab(id,btn){document.querySelectorAll('.tab').forEach(t=>t.classList.add('hide'));
+ document.getElementById(id).classList.remove('hide');
+ document.querySelectorAll('nav button').forEach(b=>b.classList.remove('active'));
+ btn.classList.add('active');
+ if(id==='dash')loadDash();if(id==='users')loadUsers();if(id==='set')loadSet();}
+async function loadDash(){const s=await api('stats');
+ document.getElementById('dash').innerHTML=`<div class="card">
+ <div class="stat"><b>${s.users}</b>Jami foydalanuvchilar</div>
+ <div class="stat"><b>${s.banned}</b>Banlangan</div>
+ <div class="stat"><b>${s.total_messages}</b>Jami xabarlar</div>
+ <div class="stat"><b>${s.active_today}</b>Bugun faol</div>
+ <div class="stat"><b>${esc(s.voice)}</b>Joriy ovoz</div></div>`;}
+async function loadUsers(){const us=await api('users');
+ let rows=us.map(u=>`<tr><td>${esc(u.first_name)}${u.username?' @'+esc(u.username):''}</td>
+ <td>${u.messages}</td><td>${esc(u.last_seen||'')}</td>
+ <td>${u.banned?'<span class="tag ban">BAN</span>':'<span class="tag ok">OK</span>'}</td>
+ <td>${u.banned?`<button class="act unbanbtn" onclick="unban('${u.id}')">Unban</button>`
+ :`<button class="act banbtn" onclick="ban('${u.id}')">Ban</button>`}</td></tr>`).join('');
+ document.getElementById('users').innerHTML=`<div class="card"><table>
+ <tr><th>Foydalanuvchi</th><th>Xabarlar</th><th>So'nggi faoliyat</th><th>Holat</th><th></th></tr>${rows}</table></div>`;}
+async function ban(uid){await api('ban',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid})});loadUsers()}
+async function unban(uid){await api('unban',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid})});loadUsers()}
+async function doBroadcast(){const t=document.getElementById('bcText').value;
+ const r=await api('broadcast',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:t})});
+ document.getElementById('bcMsg').textContent=`Yuborildi: ${r.sent}, xato: ${r.failed}`;}
+async function loadSet(){const s=await api('settings');
+ const sel=document.getElementById('voiceSel');
+ sel.innerHTML=s.voices.map(v=>`<option ${v===s.voice?'selected':''}>${v}</option>`).join('');}
+async function setVoice(){const v=document.getElementById('voiceSel').value;
+ await api('voice',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({voice:v})});
+ document.getElementById('setMsg').textContent='Saqlandi ✓';loadDash();}
+loadDash();
+</script></body></html>"""
+
+
+def _users_payload() -> list:
+    out = []
+    for uid, u in sorted(users_db.items(), key=lambda x: x[1].get("last_seen", ""), reverse=True):
+        out.append({
+            "id": uid,
+            "first_name": u.get("first_name", ""),
+            "username": u.get("username", ""),
+            "messages": u.get("messages", 0),
+            "first_seen": u.get("first_seen", ""),
+            "last_seen": u.get("last_seen", ""),
+            "banned": bool(u.get("banned")),
+        })
+    return out
+
+
+async def _do_broadcast(text: str) -> dict:
+    sent = failed = 0
+    for uid, u in users_db.items():
+        if u.get("banned"):
+            continue
+        try:
+            await BOT.send_message(chat_id=int(uid), text=text)
+            sent += 1
+        except Exception:
+            failed += 1
+    return {"sent": sent, "failed": failed}
+
+
+def start_admin_server() -> None:
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
+    from urllib.parse import urlparse
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b"ok")
+            path = urlparse(self.path).path
+            if path in ("/", "/health", "/healthz"):
+                return _send(self, 200, b"ok", "text/plain")
+            if not _admin_check(self):
+                return _send(self, 403, b"Forbidden", "text/plain")
+            if path == "/admin":
+                return _send(self, 200, ADMIN_HTML.encode(), "text/html; charset=utf-8")
+            if path == "/api/stats":
+                import time as _t
+                today = _t.strftime("%Y-%m-%d")
+                active_today = sum(1 for u in users_db.values() if (u.get("last_seen") or "").startswith(today))
+                return _json(self, {
+                    "users": len(users_db),
+                    "banned": sum(1 for u in users_db.values() if u.get("banned")),
+                    "total_messages": sum(u.get("messages", 0) for u in users_db.values()),
+                    "active_today": active_today,
+                    "voice": get_orpheus_voice(),
+                })
+            if path == "/api/users":
+                return _json(self, _users_payload())
+            if path == "/api/settings":
+                return _json(self, {"voice": get_orpheus_voice(), "voices": ORPHEUS_VOICES})
+            return _send(self, 404, b"Not found", "text/plain")
+
+        def do_POST(self):
+            path = urlparse(self.path).path
+            if not _admin_check(self):
+                return _send(self, 403, b"Forbidden", "text/plain")
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                import json
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except Exception:
+                return _json(self, {"error": "bad json"}, 400)
+            if path == "/api/ban":
+                uid = str(body.get("uid", ""))
+                if uid in users_db:
+                    users_db[uid]["banned"] = True
+                    save_users()
+                    return _json(self, {"ok": True})
+                return _json(self, {"error": "user not found"}, 404)
+            if path == "/api/unban":
+                uid = str(body.get("uid", ""))
+                if uid in users_db:
+                    users_db[uid]["banned"] = False
+                    save_users()
+                    return _json(self, {"ok": True})
+                return _json(self, {"error": "user not found"}, 404)
+            if path == "/api/voice":
+                voice = str(body.get("voice", ""))
+                if voice in ORPHEUS_VOICES:
+                    set_orpheus_voice(voice)
+                    return _json(self, {"ok": True, "voice": voice})
+                return _json(self, {"error": "unknown voice"}, 400)
+            if path == "/api/broadcast":
+                text = str(body.get("text", "")).strip()
+                if not text:
+                    return _json(self, {"error": "empty text"}, 400)
+                if APP_LOOP is None or BOT is None:
+                    return _json(self, {"error": "bot not ready"}, 503)
+                import asyncio
+                try:
+                    fut = asyncio.run_coroutine_threadsafe(_do_broadcast(text), APP_LOOP)
+                    return _json(self, fut.result(timeout=120))
+                except Exception as e:
+                    return _json(self, {"error": str(e)}, 500)
+            return _send(self, 404, b"Not found", "text/plain")
 
         def log_message(self, *args):
             pass
@@ -739,14 +1038,23 @@ def start_health_server() -> None:
         target=lambda: HTTPServer(("0.0.0.0", port), Handler).serve_forever(),
         daemon=True,
     ).start()
-    logger.info("Health server on port %d", port)
+    logger.info("Admin server on port %d", port)
+
+
+async def _post_init(app: "Application") -> None:
+    global APP_LOOP, BOT
+    import asyncio
+    APP_LOOP = asyncio.get_running_loop()
+    BOT = app.bot
 
 
 def main() -> None:
     load_users()
     load_history()
-    start_health_server()
-    app = Application.builder().token(TELEGRAM_TOKEN).build()
+    remote_load()
+    start_sync_thread()
+    start_admin_server()
+    app = Application.builder().token(TELEGRAM_TOKEN).post_init(_post_init).build()
     app.add_handler(CommandHandler("users", users_cmd))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
