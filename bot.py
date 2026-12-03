@@ -1215,6 +1215,7 @@ async def _do_broadcast(text: str) -> dict:
             continue
         try:
             await BOT.send_message(chat_id=int(uid), text=text)
+            log_chat(uid, "admin", "text", text)
             sent += 1
         except Exception:
             failed += 1
@@ -1255,6 +1256,7 @@ async def _do_send_media(targets: list, kind: str, data: bytes, filename: str, c
     for uid in targets:
         try:
             await _send_media_one(int(uid), kind, data, filename, caption)
+            log_chat(uid, "admin", kind, caption or f"[{kind}: {filename}]")
             sent += 1
         except Exception as e:
             logger.warning("send_media to %s failed: %s", uid, e)
@@ -1267,6 +1269,7 @@ async def _do_message(targets: list, text: str) -> dict:
     for uid in targets:
         try:
             await BOT.send_message(chat_id=int(uid), text=text)
+            log_chat(uid, "admin", "text", text)
             sent += 1
         except Exception:
             failed += 1
@@ -1302,6 +1305,19 @@ input,textarea,select{width:100%;background:#0f172a;color:#e2e8f0;border:1px sol
 .msgrow{padding:6px 10px;border-radius:8px;margin:4px 0;font-size:13px;white-space:pre-wrap;word-break:break-word}
 .msgrow.me{background:#1e3a5f}
 .msgrow.bot{background:#0f172a;border:1px solid #334155}
+.chatwrap{display:flex;flex-direction:column;height:calc(100vh - 160px);max-width:640px;margin:0 auto}
+.chathead{display:flex;align-items:center;gap:10px;padding:6px 0}
+.chathead b{font-size:15px}
+.chatlog{flex:1;overflow-y:auto;background:#0b1220;border:1px solid #334155;border-radius:14px;padding:12px;display:flex;flex-direction:column;gap:6px}
+.bubble{max-width:80%;padding:8px 12px;border-radius:16px;font-size:14px;white-space:pre-wrap;word-break:break-word;line-height:1.35}
+.bubble.me{align-self:flex-end;background:#1d4ed8;color:#fff;border-bottom-right-radius:4px}
+.bubble.bot{align-self:flex-start;background:#1e293b;border:1px solid #334155;border-bottom-left-radius:4px}
+.bubble small{display:block;font-size:10px;opacity:.55;margin-top:4px;text-align:right}
+.chatbar{display:flex;gap:6px;align-items:flex-end;padding:8px 0}
+.chatbar textarea{flex:1;resize:none;min-height:44px;max-height:120px;font-size:15px}
+.chatbar input[type=file]{display:none}
+.iconbtn{background:#1e293b;border:1px solid #334155;color:#e2e8f0;padding:10px 13px;border-radius:12px;cursor:pointer;font-size:17px}
+.sendbtn{background:#3b82f6;color:#fff;border:none;padding:10px 18px;border-radius:12px;cursor:pointer;font-size:17px}
 form.inline{display:inline}
 """
 
@@ -1398,27 +1414,39 @@ function b64(f){return new Promise(res=>{const r=new FileReader();r.onload=()=>r
 function kindOf(m){if(m.startsWith('image/'))return'photo';if(m.startsWith('video/'))return'video';if(m.startsWith('audio/'))return(/webm|ogg|opus/.test(m)?'voice':'audio');return'voice'}
 const MAX_MB=45;
 let rec=null,chunks=[],blob=null;
+const _cl=document.getElementById('chatlog');
+if(_cl)_cl.scrollTop=_cl.scrollHeight;
+const _fl=document.getElementById('fl');
+if(_fl)_fl.addEventListener('change',()=>{const f=_fl.files[0];const rs=document.getElementById('rs');if(rs)rs.textContent=f?'📎 '+f.name+' ('+(f.size/1024|0)+'KB)':''});
+const _tx=document.getElementById('txt');
+if(_tx)_tx.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendIt()}});
 async function toggleRec(){
+ const rs=document.getElementById('rs'),rb=document.getElementById('rb');
  if(rec&&rec.state==='recording'){rec.stop();return}
  try{const st=await navigator.mediaDevices.getUserMedia({audio:true});
  chunks=[];rec=new MediaRecorder(st);
  rec.ondataavailable=e=>chunks.push(e.data);
  rec.onstop=()=>{st.getTracks().forEach(t=>t.stop());blob=new Blob(chunks,{type:'audio/webm'});
-  document.getElementById('rs').textContent='Ovoz yozildi ✓';};
- rec.start();document.getElementById('rs').textContent='🔴 Yozilmoqda...';
- document.getElementById('rb').textContent="To'xtatish";}
- catch(e){document.getElementById('rs').textContent='Mic ruxsati kerak: '+e;}}
+  rs.textContent='🎤 Ovoz tayyor — yuborish uchun ➤';rb.textContent='🎤';};
+ rec.start();rs.textContent='🔴 Yozilmoqda...';rb.textContent='⏹';}
+ catch(e){rs.textContent='Mic ruxsati kerak: '+e;}}
 async function sendIt(){
+ const m=document.getElementById('cpMsg');
  const text=document.getElementById('txt').value.trim();
  const f=document.getElementById('fl').files[0];
- const m=document.getElementById('cpMsg');m.textContent='Yuborilmoqda...';
+ if(!text&&!f&&!blob){m.textContent='Matn yozing, fayl tanlang yoki ovoz yozing';return}
  if(f&&f.size>MAX_MB*1024*1024){m.textContent='Fayl juda katta (max '+MAX_MB+'MB)';return}
  if(blob&&blob.size>MAX_MB*1024*1024){m.textContent='Ovoz juda katta (max '+MAX_MB+'MB)';return}
+ m.textContent='Yuborilmoqda...';
  try{
-  if(blob&&!f){const r=await fetch('/api/send_media?key='+KEY,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:UID,kind:'voice',data_b64:await b64(blob),filename:'v.webm',caption:text})});const j=await r.json();m.textContent='Ovoz: '+j.sent+' ✓';}
-  else if(f){const r=await fetch('/api/send_media?key='+KEY,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:UID,kind:kindOf(f.type),data_b64:await b64(f),filename:f.name,caption:text})});const j=await r.json();m.textContent='Fayl: '+j.sent+' ✓';}
-  else{const r=await fetch('/api/message?key='+KEY,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:UID,text})});const j=await r.json();m.textContent='Xabar: '+j.sent+' ✓';}
+  let j;
+  if(blob&&!f){const r=await fetch('/api/send_media?key='+KEY,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:UID,kind:'voice',data_b64:await b64(blob),filename:'v.webm',caption:text})});j=await r.json();}
+  else if(f){const r=await fetch('/api/send_media?key='+KEY,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:UID,kind:kindOf(f.type),data_b64:await b64(f),filename:f.name,caption:text})});j=await r.json();}
+  else{const r=await fetch('/api/message?key='+KEY,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:UID,text})});j=await r.json();}
+  if(j.error||j.sent===undefined){m.textContent='Xato: '+(j.error||JSON.stringify(j));return}
   blob=null;document.getElementById('rs').textContent='';
+  if(UID==='all'){m.textContent='Yuborildi: '+j.sent+', xato: '+(j.failed||0)+' ✓';document.getElementById('txt').value='';if(_fl)_fl.value='';}
+  else location.reload();
  }catch(e){m.textContent='Xato: '+e;}}
 </script>"""
 
@@ -1428,13 +1456,18 @@ BC_JS = COMPOSE_JS.replace(
 )
 
 
+def _bubble(from_: str, kind: str, text: str, ts: str = "") -> str:
+    me = from_ == "user"
+    icon = "📤" if from_ == "admin" else KIND_ICONS.get(kind, "💬")
+    return (f'<div class="bubble {"me" if me else "bot"}">{_esc(text)}'
+            f'<small>{_esc(ts)} {icon}</small></div>')
+
+
 def _history_block_html(uid: str) -> str:
-    entries = chatlog.get(str(uid), [])[-30:]
+    entries = chatlog.get(str(uid), [])[-50:]
     if entries:
         return "".join(
-            f'<div class="msgrow {"me" if e.get("from") == "user" else "bot"}">'
-            f'<small style="color:#94a3b8">{_esc(e.get("ts", ""))} {_esc(KIND_ICONS.get(e.get("kind"), "💬"))}</small><br>'
-            f'<b>{"👤" if e.get("from") == "user" else "🤖"}</b> {_esc(e.get("text", ""))}</div>'
+            _bubble(e.get("from", "bot"), e.get("kind", "text"), e.get("text", ""), e.get("ts", ""))
             for e in entries
         )
     # fallback: legacy AI-context history (text messages only, no timestamps)
@@ -1442,40 +1475,36 @@ def _history_block_html(uid: str) -> str:
         h = histories.get(int(uid), {})
     except Exception:
         h = {}
-    parts = []
+    bubbles = []
     for lang in ("uz", "en"):
-        msgs = h.get(lang) or []
-        if not msgs:
-            continue
-        rows = "".join(
-            f'<div class="msgrow {"me" if m.get("role") == "user" else "bot"}">'
-            f'<b>{"👤" if m.get("role") == "user" else "🤖"}</b> {_esc(m.get("content", ""))}</div>'
-            for m in msgs[-20:]
-        )
-        parts.append(f'<div style="margin:8px 0"><b style="font-size:12px;color:#94a3b8">{lang.upper()} (eski tarix)</b>{rows}</div>')
-    if not parts:
-        return '<p style="font-size:12px;color:#94a3b8">Suhbat tarixi topilmadi</p>'
-    return "".join(parts)
+        for m in (h.get(lang) or [])[-20:]:
+            bubbles.append(_bubble(m.get("role", "user"), "text", m.get("content", ""), f"[{lang}]"))
+    if not bubbles:
+        return '<p style="font-size:12px;color:#94a3b8;padding:8px">Suhbat tarixi topilmadi</p>'
+    return "".join(bubbles)
 
 
 def _compose_html(key: str, uid: str, done: str = "") -> bytes:
     target = users_db.get(uid, {})
     name = _esc(target.get("first_name", "")) + (f" @{_esc(target['username'])}" if target.get("username") else "")
     hist = _history_block_html(uid)
-    body = f"""<div class="card"><h3>💬 Suhbat tarixi — {_esc(uid)}</h3>{hist}</div>
-<div class="card"><h3>✉️ Xabar → {_esc(uid)} {name}</h3>
-<p style="font-size:12px;color:#94a3b8;margin-bottom:8px">Matn, fayl (rasm/video/audio) yoki ovozli xabar yuborish</p>
-<form method="post" action="/admin/message?key={_esc(key)}">
-<input type="hidden" name="uid" value="{_esc(uid)}">
-<textarea id="txt" name="text" rows="3" placeholder="Xabar matni (ixtiyoriy)"></textarea>
-<button type="submit">Yuborish (matn)</button>
-<a class="btn gray" href="/admin/users?key={_esc(key)}">← Orqaga</a>
-<div class="msg" id="cpMsg">{_esc(done)}</div></form>
+    body = f"""<div class="chatwrap">
+<div class="chathead">
+<a class="btn gray" href="/admin/users?key={_esc(key)}" style="width:auto;padding:6px 14px">← Orqaga</a>
+<div><b>{_esc(uid)}</b> {name}</div>
+</div>
+<div class="chatlog" id="chatlog">{hist}</div>
+<div class="chatbar">
+<label class="iconbtn" for="fl" title="Fayl yuborish">📎</label>
 <input type="file" id="fl" accept="image/*,video/*,audio/*">
-<div style="display:flex;gap:8px;align-items:center;margin:6px 0">
-<button type="button" id="rb" onclick="toggleRec()">🎤 Ovoz yozish</button>
-<span id="rs" style="font-size:12px"></span>
-<button type="button" onclick="sendIt()">Yuborish (fayl/ovoz)</button></div></div>{COMPOSE_JS}"""
+<button type="button" class="iconbtn" id="rb" onclick="toggleRec()" title="Ovoz yozish">🎤</button>
+<textarea id="txt" rows="1" placeholder="Xabar yozing..."></textarea>
+<button type="button" class="sendbtn" onclick="sendIt()" title="Yuborish">➤</button>
+</div>
+<div style="display:flex;gap:10px;align-items:center">
+<span id="rs" style="font-size:12px;color:#94a3b8"></span>
+<span class="msg" id="cpMsg" style="margin:0">{_esc(done)}</span>
+</div></div>{COMPOSE_JS}"""
     # nav'da users active bo'lishi uchun maxsus page
     links = [("users", "👥 Foydalanuvchilar")]
     nav = "".join(f'<a href="/admin/{s}?key={_esc(key)}" class="on">{l}</a>' for s, l in links)
