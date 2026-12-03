@@ -1,4 +1,4 @@
-name: Keep Render service awake
+name: keepalive
 
 on:
   schedule:
@@ -10,4 +10,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Ping health endpoint
-        run: curl -fsS -m 60 -o /dev/null -w "%{http_code}\n" https://voicebot-sz87.onrender.com
+        run: curl -fsS --max-time 60 https://voicebot-sz87.onrender.com/health
